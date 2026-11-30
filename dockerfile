@@ -8,6 +8,7 @@
 # ---------- Base images (override to point at Artifactory) ----------
 ARG REGISTRY=docker.io
 ARG ALPINE_TAG=3.22
+ARG REGISTRY_TAG=3.1.2
 # 28.0.1 shipped dockerd/runc built with Go 1.23.6 -> 15 open stdlib CVEs in Trivy.
 # Avoid 29.7.0 (known archive-extraction regression). Verify the tag exists in
 ARG CT_IMAGE=quay.io/helmpack/chart-testing:v3.14.0
@@ -20,6 +21,7 @@ ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.10
 #   --build-arg UV_IMAGE=artifactory.corp/ghcr-remote/astral-sh/uv:0.12.10
 FROM ${CT_IMAGE} AS ct
 FROM ${UV_IMAGE} AS uv
+FROM ${REGISTRY}/library/registry:${REGISTRY_TAG} AS registry
 
 
 # ==========================================================
@@ -51,6 +53,7 @@ ARG HELM_VERSION=3.21.4
 ARG KUBECTL_VERSION=1.37.0
 ARG YQ_VERSION=4.53.4
 ARG RANCHER_VERSION=2.15.1
+ARG CRANE_VERSION=0.22.1
 
 ENV CURL_OPTS="--proto =https --tlsv1.2 -fsSL --retry 3 --retry-delay 2 --max-time 600"
 
@@ -106,13 +109,19 @@ RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
     curl ${CURL_OPTS} -o /out/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     curl ${CURL_OPTS} -o /out/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}"
 
+# 10. Crane (go-containerregistry)
+RUN ARCH=$(uname -m | sed 's/aarch64/arm64/') && \
+    curl ${CURL_OPTS} "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_${ARCH}.tar.gz" \
+      | tar -xz -C /out/bin crane
+
 RUN chmod 0755 /out/bin/* /out/jfr/bin/jenkinsfile-runner
 
 # Sanity check
 RUN /out/bin/jf --version >/dev/null && \
     /out/bin/kubectl version --client >/dev/null && \
     /out/bin/helm version --short >/dev/null && \
-    /out/bin/yq --version >/dev/null 
+    /out/bin/yq --version >/dev/null && \
+    /out/bin/crane version >/dev/null
     #/out/bin/rancher-v${RANCHER_VERSION} --version >/dev/null
 
 # ==========================================================
@@ -132,6 +141,8 @@ SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 # quay.io/ghcr.io refs ignored ${CT_IMAGE}/${UV_IMAGE} and broke the air-gapped build)
 COPY --from=ct /usr/local/bin/ct /usr/local/bin/ct
 COPY --from=uv /uv /bin/
+COPY --from=registry /bin/registry /usr/local/bin/registry
+COPY --from=registry /etc/distribution/config.yml /etc/distribution/config.yml
 
 # Copy all pre-downloaded binaries from builder stage
 COPY --from=builder /out/bin/ /usr/local/bin/
@@ -205,7 +216,9 @@ RUN mkdir -p ${JENKINS_HOME}/plugins && \
 
 
 # Final cleanup: no build caches, no leftover archives in the image
-RUN rm -rf /root/.cache /root/.npm /tmp/* /var/tmp/*
+RUN rm -rf /root/.cache /root/.npm /tmp/* /var/tmp/* && \
+    crane version >/dev/null && \
+    registry --version >/dev/null
 
 
 
