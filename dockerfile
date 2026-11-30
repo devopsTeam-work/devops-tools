@@ -11,7 +11,7 @@ ARG ALPINE_TAG=3.22
 ARG REGISTRY_TAG=3.1.2
 # 28.0.1 shipped dockerd/runc built with Go 1.23.6 -> 15 open stdlib CVEs in Trivy.
 # Avoid 29.7.0 (known archive-extraction regression). Verify the tag exists in
-ARG CT_IMAGE=quay.io/helmpack/chart-testing:v3.14.0
+ARG CT_IMAGE=quay.io/helmpack/chart-testing:v3.15.0
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.10
 
 # Named stages for every external image, so all of them are overridable for
