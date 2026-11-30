@@ -9,19 +9,26 @@
 ARG REGISTRY=docker.io
 ARG ALPINE_TAG=3.22
 ARG REGISTRY_TAG=3.1.2
-# 28.0.1 shipped dockerd/runc built with Go 1.23.6 -> 15 open stdlib CVEs in Trivy.
-# Avoid 29.7.0 (known archive-extraction regression). Verify the tag exists in
+ARG DOCKER_CLI_TAG=29.10.1-cli
+ARG NODE_TAG=24.22.3-slim
+ARG JENKINS_TAG=2.580.3-lts
 ARG CT_IMAGE=quay.io/helmpack/chart-testing:v3.14.0
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.10
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
 
 # Named stages for every external image, so all of them are overridable for
 # the air-gapped build, e.g.:
 #   --build-arg REGISTRY=artifactory.corp/docker-remote \
 #   --build-arg CT_IMAGE=artifactory.corp/quay-remote/helmpack/chart-testing:v3.14.0 \
-#   --build-arg UV_IMAGE=artifactory.corp/ghcr-remote/astral-sh/uv:0.12.10
+#   --build-arg UV_IMAGE=artifactory.corp/ghcr-remote/astral-sh/uv:0.13.10
 FROM ${CT_IMAGE} AS ct
 FROM ${UV_IMAGE} AS uv
 FROM ${REGISTRY}/library/registry:${REGISTRY_TAG} AS registry
+FROM ${REGISTRY}/library/docker:${DOCKER_CLI_TAG} AS docker-cli
+FROM ${REGISTRY}/jenkins/jenkins:${JENKINS_TAG} AS jenkins
+
+FROM ${REGISTRY}/library/node:${NODE_TAG} AS node-builder
+RUN npm install -g --prefix=/opt/gitlab-mcp "@structured-world/gitlab-mcp@9.1.2" && \
+    npm cache clean --force
 
 
 # ==========================================================
@@ -39,27 +46,18 @@ WORKDIR /downloads
 
 # ---------- Pinned tool versions (single place to bump) ----------
 ARG JFR_VERSION=1.0-beta-32
-ARG ORAS_VERSION=1.3.4
-ARG KUBESEAL_VERSION=0.39.1
-ARG K9S_VERSION=0.51.0
-ARG ARGOCD_VERSION=2.13.9
-ARG STERN_VERSION=1.34.0
-ARG KUBECTX_VERSION=0.11.0
-ARG KUSTOMIZE_VERSION=5.8.1
-ARG JCLI_VERSION=0.0.47
-ARG HELMIFY_VERSION=0.4.20
-ARG JFROG_CLI_VERSION=2.123.0
-ARG HELM_VERSION=3.21.4
-ARG KUBECTL_VERSION=1.37.0
-ARG YQ_VERSION=4.53.4
-ARG RANCHER_VERSION=2.15.1
+ARG JFROG_CLI_VERSION=2.134.0
+ARG HELM_VERSION=3.22.1
+ARG KUBECTL_VERSION=1.37.3
+ARG YQ_VERSION=4.54.3
+ARG RANCHER_VERSION=2.15.4
 ARG CRANE_VERSION=0.22.1
 
 ENV CURL_OPTS="--proto =https --tlsv1.2 -fsSL --retry 3 --retry-delay 2 --max-time 600"
 
 RUN mkdir -p /out/bin /out/jfr
 
-# Rancher CLI
+# 1. Rancher CLI
 RUN : "${RANCHER_VERSION:?RANCHER_VERSION is not defined}" \
     && curl ${CURL_OPTS} \
         "https://github.com/rancher/cli/releases/download/v${RANCHER_VERSION}/rancher-linux-amd64-v${RANCHER_VERSION}.tar.gz" \
@@ -71,45 +69,26 @@ RUN : "${RANCHER_VERSION:?RANCHER_VERSION is not defined}" \
     && rm -f /tmp/rancher-cli.tar.gz \
     && rm -rf "/tmp/rancher-v${RANCHER_VERSION}"
 
-# 2. Jenkins CLI (jcli)
-RUN curl ${CURL_OPTS} "https://github.com/jenkins-zh/jenkins-cli/releases/download/v${JCLI_VERSION}/jcli-linux-amd64.tar.gz" \
-      | tar -xz -C /out/bin
-
-# 3. Jenkinsfile Runner
+# 2. Jenkinsfile Runner
 RUN curl ${CURL_OPTS} -o /tmp/jfr.zip "https://github.com/jenkinsci/jenkinsfile-runner/releases/download/${JFR_VERSION}/jenkinsfile-runner-${JFR_VERSION}.zip" && \
     unzip -q /tmp/jfr.zip -d /out/jfr && rm -f /tmp/jfr.zip
 
-# 4. JFrog CLI 
+# 3. JFrog CLI
 RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
     curl ${CURL_OPTS} -o /out/bin/jf \
       "https://releases.jfrog.io/artifactory/jfrog-cli/v2-jf/${JFROG_CLI_VERSION}/jfrog-cli-linux-${ARCH}/jf"
 
-
-# 8. Kubernetes tooling
-#RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
-#    ARCH_RAW=$(uname -m) && \
-#    curl ${CURL_OPTS} "https://github.com/bitnami-labs/sealed-secrets/releases/download/v${KUBESEAL_VERSION}/kubeseal-${KUBESEAL_VERSION}-linux-${ARCH}.tar.gz" | tar -xz -C /out/bin kubeseal && \
-#    curl ${CURL_OPTS} "https://github.com/derailed/k9s/releases/download/v${K9S_VERSION}/k9s_Linux_${ARCH}.tar.gz" | tar -xz -C /out/bin k9s && \
-#    curl ${CURL_OPTS} -o /out/bin/argocd "https://github.com/argoproj/argo-cd/releases/download/v${ARGOCD_VERSION}/argocd-linux-${ARCH}" && \
-#    curl ${CURL_OPTS} "https://github.com/stern/stern/releases/download/v${STERN_VERSION}/stern_${STERN_VERSION}_linux_${ARCH}.tar.gz" | tar -xz -C /out/bin stern && \
-#    curl ${CURL_OPTS} "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_${ARCH}.tar.gz" | tar -xz -C /out/bin kustomize && \
-#    curl ${CURL_OPTS} "https://github.com/ahmetb/kubectx/releases/download/v${KUBECTX_VERSION}/kubectx_v${KUBECTX_VERSION}_linux_${ARCH_RAW}.tar.gz" | tar -xz -C /out/bin kubectx && \
-#    curl ${CURL_OPTS} "https://github.com/ahmetb/kubectx/releases/download/v${KUBECTX_VERSION}/kubens_v${KUBECTX_VERSION}_linux_${ARCH_RAW}.tar.gz" | tar -xz -C /out/bin kubens
-RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
-    curl ${CURL_OPTS} "https://github.com/derailed/k9s/releases/download/v${K9S_VERSION}/k9s_Linux_${ARCH}.tar.gz" | tar -xz -C /out/bin k9s
-
-# 7. Helm (HELM_VERSION was declared but helm was never installed -- and `ct` needs it.
-#    Drop this block if leaving helm out was intentional.)
+# 4. Helm
 RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
     curl ${CURL_OPTS} "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz" \
       | tar -xz --strip-components=1 -C /out/bin "linux-${ARCH}/helm"
 
-# 9. Kubectl, yq (Moved from Alpine apk since they are not in Ubuntu apt repos)
+# 5. Kubectl and yq
 RUN ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && \
     curl ${CURL_OPTS} -o /out/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     curl ${CURL_OPTS} -o /out/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}"
 
-# 10. Crane (go-containerregistry)
+# 6. Crane (go-containerregistry)
 RUN ARCH=$(uname -m | sed 's/aarch64/arm64/') && \
     curl ${CURL_OPTS} "https://github.com/google/go-containerregistry/releases/download/v${CRANE_VERSION}/go-containerregistry_Linux_${ARCH}.tar.gz" \
       | tar -xz -C /out/bin crane
@@ -122,7 +101,6 @@ RUN /out/bin/jf --version >/dev/null && \
     /out/bin/helm version --short >/dev/null && \
     /out/bin/yq --version >/dev/null && \
     /out/bin/crane version >/dev/null
-    #/out/bin/rancher-v${RANCHER_VERSION} --version >/dev/null
 
 # ==========================================================
 # Stage 2: Final Production Image (Ubuntu based for manylinux)
@@ -137,12 +115,16 @@ SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
 # ----------------------------------------------------------
 
-# Copy external binary tools (from the ARG-driven stages -- the hardcoded
-# quay.io/ghcr.io refs ignored ${CT_IMAGE}/${UV_IMAGE} and broke the air-gapped build)
+# Copy external binary tools (from ARG-driven stages for air-gapped builds)
 COPY --from=ct /usr/local/bin/ct /usr/local/bin/ct
 COPY --from=uv /uv /bin/
 COPY --from=registry /bin/registry /usr/local/bin/registry
 COPY --from=registry /etc/distribution/config.yml /etc/distribution/config.yml
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+COPY --from=node-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-builder /opt/gitlab-mcp /opt/gitlab-mcp
+COPY --from=jenkins /usr/share/jenkins/jenkins.war /opt/jenkins/jenkins.war
 
 # Copy all pre-downloaded binaries from builder stage
 COPY --from=builder /out/bin/ /usr/local/bin/
@@ -156,29 +138,26 @@ ENV JAVA_HOME=/usr \
     PIP_BREAK_SYSTEM_PACKAGES=1
 
 # Install base OS packages via apt (Ubuntu).
+# docker CLI/buildx and Node.js come from official pinned stages above instead of
+# stale Ubuntu packages (docker.io/npm pulled vulnerable containerd/buildkit/node-lodash).
 RUN apt-get update && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
     git git-lfs bash tcsh curl sudo python3 python3-pip python3-venv iputils-ping tcpdump \
     wget skopeo zip util-linux jq vim nano podman podman-compose fuse-overlayfs openjdk-21-jre-headless \
-    unzip tar fonts-dejavu-core npm sshpass openssh-client openssh-server \
-    iptables openssl uidmap xfsprogs xz-utils pigz btrfs-progs e2fsprogs kmod ca-certificates docker.io docker-buildx && \
+    unzip tar fonts-dejavu-core sshpass openssh-client openssh-server \
+    iptables openssl uidmap xfsprogs xz-utils pigz btrfs-progs e2fsprogs kmod ca-certificates && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Python and NPM packages
-# Thanks to Ubuntu's glibc, pip will now identify the system correctly and pull manylinux wheels!
-# uv resolves and installs on its own -- seeding pip/setuptools/wheel into these
-# prefixes was dead weight. `npm audit fix` was rewriting the pinned dependency
-# tree at build time and `|| true` swallowed every failure: both removed.
-RUN uv pip install --system --no-cache --prefix=/opt/mcp-atlassian mcp-atlassian==0.23.1 && \
+# Install Python MCP packages
+# Thanks to Ubuntu's glibc, pip identifies the system correctly and pulls manylinux wheels.
+RUN uv pip install --system --no-cache --prefix=/opt/mcp-atlassian mcp-atlassian==0.24.8 && \
     uv pip install --system --no-cache --prefix=/opt/jenkins-mcp mcp-jenkins==3.5.0 && \
-    npm install -g --prefix=/opt/gitlab-mcp "@structured-world/gitlab-mcp@9.1.2" && \
-    npm cache clean --force && \
-    rm -rf /root/.cache /root/.npm /tmp/*
+    rm -rf /root/.cache /tmp/*
 
-# ---------- Jenkins WAR + plugins ----------
-ARG JENKINS_VERSION=2.568.2
+# ---------- Jenkins WAR hardening + plugins ----------
+ARG COMMONS_CODEC_VERSION=1.23.0
 
 # TODO: replace every `:latest` with the exact version from /opt/jenkins/plugins.lock
 # (written by the build below). `:latest` makes this image non-reproducible and
@@ -195,9 +174,21 @@ ARG JENKINS_PLUGINS="\
     git:latest \
     git-client:latest"
 
-RUN mkdir -p ${JENKINS_HOME}/plugins && \
-    curl ${CURL_OPTS} -o ${JENKINS_HOME}/jenkins.war \
-      "https://get.jenkins.io/war-stable/${JENKINS_VERSION}/jenkins.war" && \
+RUN mkdir -p ${JENKINS_HOME}/plugins /tmp/war-patch/WEB-INF/lib && \
+    if unzip -Z1 "${JENKINS_HOME}/jenkins.war" "WEB-INF/lib/commons-codec-1.22.*.jar" >/dev/null 2>&1; then \
+        curl ${CURL_OPTS} -o "/tmp/war-patch/WEB-INF/lib/commons-codec-${COMMONS_CODEC_VERSION}.jar" \
+          "https://repo1.maven.org/maven2/commons-codec/commons-codec/${COMMONS_CODEC_VERSION}/commons-codec-${COMMONS_CODEC_VERSION}.jar" && \
+        zip -d "${JENKINS_HOME}/jenkins.war" "WEB-INF/lib/commons-codec-1.22.*.jar" && \
+        (cd /tmp/war-patch && zip -u "${JENKINS_HOME}/jenkins.war" "WEB-INF/lib/commons-codec-${COMMONS_CODEC_VERSION}.jar"); \
+    fi && \
+    COMMONS_IO_ENTRY=$(unzip -Z1 "${JENKINS_HOME}/jenkins.war" "WEB-INF/lib/commons-io-*.jar" | awk 'NR==1 {print}') && \
+    COMMONS_IO_JAR=$(basename "${COMMONS_IO_ENTRY}") && \
+    COMMONS_IO_VER=$(printf '%s' "${COMMONS_IO_JAR}" | sed -E 's/^commons-io-(.*)\.jar$/\1/') && \
+    mkdir -p "/opt/jfr/repo/commons-io/commons-io/${COMMONS_IO_VER}" && \
+    unzip -p "${JENKINS_HOME}/jenkins.war" "${COMMONS_IO_ENTRY}" > "/opt/jfr/repo/commons-io/commons-io/${COMMONS_IO_VER}/${COMMONS_IO_JAR}" && \
+    rm -rf /opt/jfr/repo/commons-io/commons-io/2.11.0 && \
+    sed -i "s|commons-io/2\.11\.0/commons-io-2\.11\.0\.jar|commons-io/${COMMONS_IO_VER}/${COMMONS_IO_JAR}|g" /opt/jfr/bin/jenkinsfile-runner && \
+    rm -rf /tmp/war-patch && \
     for p in ${JENKINS_PLUGINS}; do \
         name="${p%%:*}"; ver="${p##*:}"; \
         if [ "$ver" = "latest" ]; then \
@@ -215,11 +206,14 @@ RUN mkdir -p ${JENKINS_HOME}/plugins && \
     cat ${JENKINS_HOME}/plugins.lock
 
 
-# Final cleanup: no build caches, no leftover archives in the image
+# Final cleanup and sanity check: no build caches, no leftover archives in the image
 RUN rm -rf /root/.cache /root/.npm /tmp/* /var/tmp/* && \
     crane version >/dev/null && \
-    registry --version >/dev/null
-
+    registry --version >/dev/null && \
+    docker --version >/dev/null && \
+    docker buildx version >/dev/null && \
+    node --version >/dev/null && \
+    jenkinsfile-runner --version >/dev/null
 
 
 ENTRYPOINT ["jenkinsfile-runner", "-w", "/opt/jenkins", "-f", "/workspace/Jenkinsfile", "-p", "/opt/jenkins/plugins", "--workspace", "/workspace"]
