@@ -8,23 +8,26 @@
 # ---------- Base images (override to point at Artifactory) ----------
 ARG REGISTRY=docker.io
 ARG ALPINE_TAG=3.22
+ARG GO_TAG=1.27.4-alpine
 ARG REGISTRY_TAG=3.1.2
 ARG DOCKER_CLI_TAG=29.10.1-cli
 ARG NODE_TAG=24.22.3-slim
-ARG JENKINS_TAG=2.580.3-lts
-ARG CT_IMAGE=quay.io/helmpack/chart-testing:v3.14.0
+ARG JENKINS_TAG=2.592
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
 
 # Named stages for every external image, so all of them are overridable for
 # the air-gapped build, e.g.:
 #   --build-arg REGISTRY=artifactory.corp/docker-remote \
-#   --build-arg CT_IMAGE=artifactory.corp/quay-remote/helmpack/chart-testing:v3.14.0 \
 #   --build-arg UV_IMAGE=artifactory.corp/ghcr-remote/astral-sh/uv:0.13.10
-FROM ${CT_IMAGE} AS ct
 FROM ${UV_IMAGE} AS uv
 FROM ${REGISTRY}/library/registry:${REGISTRY_TAG} AS registry
 FROM ${REGISTRY}/library/docker:${DOCKER_CLI_TAG} AS docker-cli
 FROM ${REGISTRY}/jenkins/jenkins:${JENKINS_TAG} AS jenkins
+
+FROM ${REGISTRY}/library/golang:${GO_TAG} AS ct-builder
+RUN mkdir -p /out/bin && \
+    CGO_ENABLED=0 GOBIN=/out/bin go install -trimpath -ldflags="-s -w" github.com/helm/chart-testing/v3/ct@v3.15.0 && \
+    /out/bin/ct version
 
 FROM ${REGISTRY}/library/node:${NODE_TAG} AS node-builder
 RUN npm install -g --prefix=/opt/gitlab-mcp "@structured-world/gitlab-mcp@9.1.2" && \
@@ -116,7 +119,7 @@ SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 # ----------------------------------------------------------
 
 # Copy external binary tools (from ARG-driven stages for air-gapped builds)
-COPY --from=ct /usr/local/bin/ct /usr/local/bin/ct
+COPY --from=ct-builder /out/bin/ct /usr/local/bin/ct
 COPY --from=uv /uv /bin/
 COPY --from=registry /bin/registry /usr/local/bin/registry
 COPY --from=registry /etc/distribution/config.yml /etc/distribution/config.yml
@@ -124,7 +127,6 @@ COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 COPY --from=node-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-builder /opt/gitlab-mcp /opt/gitlab-mcp
-COPY --from=jenkins /usr/share/jenkins/jenkins.war /opt/jenkins/jenkins.war
 
 # Copy all pre-downloaded binaries from builder stage
 COPY --from=builder /out/bin/ /usr/local/bin/
@@ -174,7 +176,9 @@ ARG JENKINS_PLUGINS="\
     git:latest \
     git-client:latest"
 
-RUN mkdir -p ${JENKINS_HOME}/plugins /tmp/war-patch/WEB-INF/lib && \
+RUN --mount=type=bind,from=jenkins,source=/usr/share/jenkins/jenkins.war,target=/tmp/jenkins.war \
+    mkdir -p ${JENKINS_HOME}/plugins /tmp/war-patch/WEB-INF/lib && \
+    cp /tmp/jenkins.war "${JENKINS_HOME}/jenkins.war" && \
     if unzip -Z1 "${JENKINS_HOME}/jenkins.war" "WEB-INF/lib/commons-codec-1.22.*.jar" >/dev/null 2>&1; then \
         curl ${CURL_OPTS} -o "/tmp/war-patch/WEB-INF/lib/commons-codec-${COMMONS_CODEC_VERSION}.jar" \
           "https://repo1.maven.org/maven2/commons-codec/commons-codec/${COMMONS_CODEC_VERSION}/commons-codec-${COMMONS_CODEC_VERSION}.jar" && \
@@ -208,6 +212,7 @@ RUN mkdir -p ${JENKINS_HOME}/plugins /tmp/war-patch/WEB-INF/lib && \
 
 # Final cleanup and sanity check: no build caches, no leftover archives in the image
 RUN rm -rf /root/.cache /root/.npm /tmp/* /var/tmp/* && \
+    ct version >/dev/null && \
     crane version >/dev/null && \
     registry --version >/dev/null && \
     docker --version >/dev/null && \
