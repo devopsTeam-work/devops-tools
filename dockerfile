@@ -1,21 +1,15 @@
 # ==========================================================
 # Minimal hardened image containing only Python, crane, and registry.
-# Built locally inside ELTA using ephemeral build-time CA secrets and
-# assembled into a clean final stage with zero corporate CA certificates
-# and zero internal ELTA/Artifactory metadata so it is safe to push to
-# Docker Hub (public registry).
+# Uses public upstream registries only (Docker Hub, PyPI, Go Proxy, Alpine CDN)
+# with zero corporate CA certificates or internal infrastructure references.
 #
-# Local ELTA build:
-#   docker build --provenance=false --sbom=false \
-#     --secret id=ca,src=/etc/ssl/certs/ca-certificates.crt \
-#     -t python-crane-registry:1.2 .
+# Build:
+#   docker build -t python-crane-registry:1.2 .
 # ==========================================================
 
-ARG DOCKER_REGISTRY=artifactory.gcp.elta.co.il/docker.io
-ARG DHI_REGISTRY=artifactory.gcp.elta.co.il/dhi.io
+ARG DOCKER_REGISTRY=docker.io
 ARG GO_TAG=1.27.4-alpine
 ARG PYTHON_TAG=3.14.10-alpine3.24
-ARG DHI_KEYS_TAG=3.12-alpine3.24-dev
 ARG CRANE_TAG=v0.22.1
 ARG REGISTRY_TAG=3.1.2
 
@@ -29,11 +23,9 @@ ARG CRANE_TAG
 ARG REGISTRY_TAG
 ARG GOPROXY=https://proxy.golang.org
 
-RUN --mount=type=secret,id=ca,target=/tmp/ca.crt \
-    --mount=type=cache,target=/go/pkg/mod \
+RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -eux; \
-    if [ -s /tmp/ca.crt ]; then export SSL_CERT_FILE=/tmp/ca.crt; fi; \
     export GOPROXY="${GOPROXY}"; \
     mkdir -p /out/bin; \
     # 1. Build crane with Go 1.27.4
@@ -65,33 +57,21 @@ RUN --mount=type=secret,id=ca,target=/tmp/ca.crt \
 # Only used to copy the official /etc/distribution/config.yml (no Go 1.26.8 binary)
 FROM ${DOCKER_REGISTRY}/library/registry:${REGISTRY_TAG} AS registry-config
 
-# Only used at build time to verify package signatures from the public DHI Alpine 3.24 APK repo
-FROM ${DHI_REGISTRY}/python:${DHI_KEYS_TAG} AS dhi-keys
-
 # Build and patch the complete root filesystem in an intermediate stage so no
-# corporate CA secret references, ELTA URLs, or stale vulnerable layers survive
-# into the final image.
+# stale vulnerable lower layers or temporary caches survive into the final image.
 FROM ${DOCKER_REGISTRY}/library/python:${PYTHON_TAG} AS rootfs
 
-ARG PIP_INDEX_URL=https://artifactory.gcp.elta.co.il/artifactory/api/pypi/pypi.org/simple
+ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG PIP_VERSION=26.3
-ARG APK_REPO=https://dhi.io/apk/alpine/v3.24/main
 
-# 1. Upgrade Alpine 3.24 OS packages (fixes CVE-2026-95691 and all OpenSSL/zlib CVEs)
-#    using signed packages from the public DHI Alpine 3.24 repo, then remove temporary DHI keys.
+# 1. Upgrade Alpine 3.24 OS packages from official Alpine repos (fixes CVE-2026-95691
+#    and all OpenSSL/zlib CVEs).
 # 2. Upgrade pip to 26.3 (fixes vendored urllib3 & msgpack CVEs) and remove ensurepip bundled wheel.
 # 3. Remove dead vendored pip/_vendor/pkg_resources (extracted from setuptools 70.3.0;
 #    unconditionally unused on Python 3.14+ where pip only uses importlib.metadata) and
 #    keep vendor.txt, bom.cdx.json, and RECORD accurate (fixes CVE-2026-23949 & CVE-2025-47273).
-RUN --mount=type=secret,id=ca,target=/tmp/ca.crt \
-    --mount=type=bind,from=dhi-keys,source=/etc/apk/keys,target=/tmp/dhi-keys \
-    set -eux; \
-    if [ -s /tmp/ca.crt ]; then export PIP_CERT=/tmp/ca.crt SSL_CERT_FILE=/tmp/ca.crt; fi; \
-    cp /tmp/dhi-keys/*dhi*.rsa.pub /etc/apk/keys/; \
-    apk upgrade --no-cache \
-      --repositories-file /dev/null \
-      --repository "${APK_REPO}"; \
-    rm -f /etc/apk/keys/*dhi*.rsa.pub; \
+RUN set -eux; \
+    apk upgrade --no-cache; \
     pip install --no-cache-dir --root-user-action=ignore --index-url "${PIP_INDEX_URL}" --upgrade "pip==${PIP_VERSION}"; \
     rm -rf /usr/local/lib/python3.14/ensurepip/_bundled /root/.cache /var/cache/apk/*; \
     python3 - <<'PY'
@@ -151,9 +131,8 @@ COPY --from=go-builder /out/bin/crane /usr/local/bin/crane
 COPY --from=go-builder /out/bin/registry /usr/local/bin/registry
 COPY --from=registry-config /etc/distribution/config.yml /etc/distribution/config.yml
 
-# Verify all tools and stdlib modules work cleanly and confirm no build secret remains
-RUN [ ! -e /tmp/ca.crt ] && \
-    python3 --version && \
+# Verify all tools and stdlib modules work cleanly
+RUN python3 --version && \
     python3 -c "import ssl, hashlib, ctypes, zlib, sqlite3, lzma, bz2; print(ssl.OPENSSL_VERSION)" && \
     pip --version && \
     pip check && \
@@ -163,8 +142,7 @@ RUN [ ! -e /tmp/ca.crt ] && \
 
 # ==========================================================
 # Final clean public image:
-# - Zero corporate CA certificates (only upstream public root CAs)
-# - Zero ELTA / Artifactory / ca.crt metadata in layer history
+# - Upstream public root CAs only (no custom certificates)
 # - Single squashed rootfs layer (no stale vulnerable lower layers)
 # ==========================================================
 FROM scratch
